@@ -1,0 +1,31 @@
+[package]
+name = "dsh-tray"
+version = "2.0.0"
+description = "Tray host and watchdog for DeepSeek Harness (dsh web)"
+authors = ["dsh-tray contributors"]
+edition = "2021"
+rust-version = "1.77"
+
+[lib]
+name = "dsh_tray_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon"] }
+tauri-plugin-single-instance = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+dirs = "6"
+
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = "s"
+strip = true
+panic = "abort"
+
+[profile.dev]
+panic = "unwind"

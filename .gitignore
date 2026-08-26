@@ -1,0 +1,12 @@
+node_modules/
+dist/
+src-tauri/target/
+src-tauri/gen/
+*.log
+logs/
+coverage/
+cargo-test-out.txt
+.DS_Store
+npm-cache/
+.npm-cache/
+_wdtest/
