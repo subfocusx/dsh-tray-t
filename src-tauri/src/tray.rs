@@ -24,6 +24,10 @@ const MENU_AGENTS_SUMMARY: &str = "agents_summary";
 const MENU_AGENTS_NONE: &str = "agents_none";
 /// Toggle: launch this tray + dsh on Windows login.
 const MENU_AUTOSTART: &str = "autostart";
+/// Toggle: play a sound when an agent finishes its work.
+const MENU_SOUND: &str = "sound";
+/// Manual "play the finish cue now" for diagnosing the sound path.
+const MENU_SOUND_TEST: &str = "sound_test";
 /// Theme submenu (Auto / Light / Dark).
 const MENU_THEME: &str = "theme";
 const MENU_THEME_AUTO: &str = "theme_auto";
@@ -121,6 +125,21 @@ pub fn setup_tray(
     None::<&str>,
   )?;
 
+  // "Sound on finish" toggle (a check item) mirrored to SettingsState so the
+  // refresher can re-sync its checked flag after a manual toggle.
+  let sound_i = CheckMenuItem::with_id(
+    app,
+    MENU_SOUND,
+    i18n.t("menu_sound"),
+    true,
+    state.settings.sound(),
+    None::<&str>,
+  )?;
+
+  // Manual "Test sound" row: plays the finish cue on demand so the sound path
+  // can be verified independently of the agent event trigger.
+  let sound_test_i = MenuItem::with_id(app, MENU_SOUND_TEST, i18n.t("menu_sound_test"), true, None::<&str>)?;
+
   // Theme submenu: three mutually-exclusive check items.
   let theme = crate::settings::theme_from_str(&state.cfg.menutheme);
   let theme_auto =
@@ -205,6 +224,8 @@ pub fn setup_tray(
       &agents_sub,
       &sep1,
       &autostart_i,
+      &sound_i,
+      &sound_test_i,
       &theme_sub,
       &open,
       &zoom_sub,
@@ -255,6 +276,7 @@ pub fn setup_tray(
     agents_sub,
     agents_summary,
     autostart_i,
+    sound_i,
     theme_sub,
     theme_auto,
     theme_light,
@@ -281,6 +303,7 @@ struct CycleState {
   status_rev: u64,
   agent_rev: u64,
   autostart: Option<bool>,
+  sound: Option<bool>,
   theme: String,
   /// Last zoom factor rendered into the informational row.
   zoom: Option<f64>,
@@ -316,6 +339,15 @@ impl CycleState {
     true
   }
 
+  /// True (once) when the "sound on finish" flag differs from last drawn state.
+  fn sound_changed(&mut self, now: bool) -> bool {
+    if self.sound == Some(now) {
+      return false;
+    }
+    self.sound = Some(now);
+    true
+  }
+
   /// True (once) when the theme value differs from the last drawn state.
   fn theme_changed(&mut self, now: &str) -> bool {
     if self.theme == now {
@@ -346,6 +378,7 @@ fn spawn_refresher<R: tauri::Runtime>(
   agents_sub: Submenu<R>,
   agents_summary: MenuItem<R>,
   autostart_item: CheckMenuItem<R>,
+  sound_item: CheckMenuItem<R>,
   _theme_sub: Submenu<R>,
   theme_auto: CheckMenuItem<R>,
   theme_light: CheckMenuItem<R>,
@@ -364,6 +397,7 @@ fn spawn_refresher<R: tauri::Runtime>(
   let notifications_enabled = state.cfg.notifications;
   let agent_notifications = state.cfg.agentnotifications;
   let badge_enabled = state.cfg.badgeicon;
+  let sound_file = state.cfg.resolve_path(&state.tray_root, &state.cfg.soundfile);
   let logger = state.logger.clone();
   // Copy the raw RGBA bytes into an owned 'static image — `to_owned()` on the
   // borrowed `app` icon keeps a (non-static) borrow of `app`, so detach it.
@@ -389,9 +423,12 @@ fn spawn_refresher<R: tauri::Runtime>(
         }
       }
 
-      // --- settings: autostart check + theme radio -------------------------
+      // --- settings: autostart + sound check + theme radio -----------------
       if cycle.autostart_changed(settings.autostart()) {
         let _ = autostart_item.set_checked(cycle.autostart.unwrap_or(false));
+      }
+      if cycle.sound_changed(settings.sound()) {
+        let _ = sound_item.set_checked(cycle.sound.unwrap_or(false));
       }
       let theme_now = settings.theme();
       if cycle.theme_changed(&theme_now) {
@@ -445,6 +482,14 @@ fn spawn_refresher<R: tauri::Runtime>(
         rebuild_agents(&app, &agents_sub, &i18n, &asnap);
       }
       for ev in agent.drain_events() {
+        // Completion cue: a modern Windows sound when an agent stops working —
+        // either it finished its turn and is waiting for input (`Waiting`) or
+        // its session ended (`Finished`). Independent of the balloon toggle.
+        if settings.sound()
+          && matches!(ev, AgentEvent::Finished { .. } | AgentEvent::Waiting { .. })
+        {
+          crate::sound::play_agent_finished(&sound_file);
+        }
         if agent_notifications {
           let (title, body) = agent_balloon_text(&i18n, ev);
           logger.info(&format!("agent balloon: {} — {}", title, body));
@@ -452,6 +497,12 @@ fn spawn_refresher<R: tauri::Runtime>(
         } else {
           logger.info("agent notification suppressed (config)");
         }
+      }
+      // Main-session completion cue: the model the user chats with is NOT a
+      // subagent (its `origin` is absent), so it never emits a subagent event.
+      // Track it separately and play the finish sound when it goes running→idle.
+      if settings.sound() && agent.take_main_finished() {
+        crate::sound::play_agent_finished(&sound_file);
       }
 
       thread::sleep(REFRESH_INTERVAL);
@@ -682,6 +733,8 @@ enum MenuAction {
   AgentLog(String),
   AgentStop(String),
   AutostartToggle,
+  SoundToggle,
+  SoundTest,
   ThemeSelect(Theme),
   ZoomIn,
   ZoomOut,
@@ -709,6 +762,8 @@ fn menu_action(id: &str) -> MenuAction {
   }
   match id {
     MENU_AUTOSTART => MenuAction::AutostartToggle,
+    MENU_SOUND => MenuAction::SoundToggle,
+    MENU_SOUND_TEST => MenuAction::SoundTest,
     MENU_THEME_AUTO => MenuAction::ThemeSelect(Theme::Auto),
     MENU_THEME_LIGHT => MenuAction::ThemeSelect(Theme::Light),
     MENU_THEME_DARK => MenuAction::ThemeSelect(Theme::Dark),
@@ -736,6 +791,8 @@ fn on_menu_event(app: &AppHandle, id: &str) {
     MenuAction::AgentLog(agent_id) => on_agent_log(&state, &agent_id),
     MenuAction::AgentStop(agent_id) => on_agent_stop(&state, &agent_id),
     MenuAction::AutostartToggle => on_autostart_toggle(&state),
+    MenuAction::SoundToggle => on_sound_toggle(&state),
+    MenuAction::SoundTest => on_sound_test(&state),
     MenuAction::ThemeSelect(theme) => on_theme_select(&state, theme),
     MenuAction::ZoomIn => on_zoom(app, &state, ZoomDirection::In),
     MenuAction::ZoomOut => on_zoom(app, &state, ZoomDirection::Out),
@@ -791,6 +848,37 @@ fn on_menu_event(app: &AppHandle, id: &str) {
 /// the shared settings state so the refresher re-checks the menu radio.
 fn on_autostart_toggle(state: &AppState) {
   toggle_autostart(state, &crate::settings::autostart_lnk());
+}
+
+/// "Sound on finish" toggle: flip the shared settings state and persist it to
+/// `dsh-tray.json`. The refresher re-syncs the menu checkbox on its next cycle.
+fn on_sound_toggle(state: &AppState) {
+  let target = !state.settings.sound();
+  state.logger.info(&format!(
+    "menu: sound on finish {}",
+    if target { "enable" } else { "disable" }
+  ));
+  state.settings.set_sound(target);
+  if let Err(e) = crate::settings::persist_sound(&state.tray_root, target) {
+    state.logger.warn(&format!("sound toggle persist failed: {}", e));
+  }
+}
+
+/// "Test sound": play the finish cue immediately so the sound path can be
+/// verified independently of the agent event trigger, and log the raw Win32
+/// result so a silent failure is diagnosable.
+fn on_sound_test(state: &AppState) {
+  let sound_file = state.cfg.resolve_path(&state.tray_root, &state.cfg.soundfile);
+  let ok = crate::sound::play_agent_finished(&sound_file);
+  let shown = if state.cfg.soundfile.is_empty() {
+    crate::sound::DEFAULT_SOUND.to_string()
+  } else {
+    sound_file.display().to_string()
+  };
+  state.logger.info(&format!(
+    "menu: sound test ({shown} → {})",
+    if ok { "ok" } else { "failed" }
+  ));
 }
 
 /// The toggle logic with the shortcut path injected (unit-testable: tests pass
@@ -1200,6 +1288,49 @@ mod tests {
   }
 
   #[test]
+  fn sound_toggle_persists_and_updates_shared_state() {
+    let root = temp_root("sound_toggle");
+    std::fs::write(
+      root.join("dsh-tray.json"),
+      r#"{"port":5000,"custom":"keep","soundonfinished":true}"#,
+    )
+    .unwrap();
+
+    let state = test_state(&root, 59920);
+    assert!(state.settings.sound());
+    on_sound_toggle(&state);
+
+    assert!(!state.settings.sound());
+    let v: serde_json::Value =
+      serde_json::from_str(&std::fs::read_to_string(root.join("dsh-tray.json")).unwrap())
+        .unwrap();
+    assert_eq!(v["soundonfinished"], false);
+    assert_eq!(v["custom"], "keep");
+    let _ = std::fs::remove_dir_all(&root);
+  }
+
+  #[test]
+  fn sound_toggle_without_config_file_still_toggles_live() {
+    let root = temp_root("sound_missing");
+    let state = test_state(&root, 59921);
+    on_sound_toggle(&state);
+    // Live state always flips (the toggle must feel instant); only the persist
+    // step fails quietly since there is no dsh-tray.json yet.
+    assert!(!state.settings.sound());
+    assert!(!root.join("dsh-tray.json").exists());
+    let _ = std::fs::remove_dir_all(&root);
+  }
+
+  #[test]
+  fn sound_test_runs_without_panicking() {
+    let root = temp_root("sound_test");
+    let state = test_state(&root, 59922);
+    // Fire-and-forget: the cue either plays or logs a failure; must not panic.
+    on_sound_test(&state);
+    let _ = std::fs::remove_dir_all(&root);
+  }
+
+  #[test]
   fn theme_select_persists_and_updates_shared_state() {
     let _notify_guard = crate::notifications::test_support::shared_lock();
     crate::notifications::test_support::reset();
@@ -1285,6 +1416,7 @@ mod tests {
     assert_eq!(menu_action(MENU_AGENT_STOP_PREFIX), MenuAction::AgentStop(String::new()));
 
     assert_eq!(menu_action(MENU_AUTOSTART), MenuAction::AutostartToggle);
+    assert_eq!(menu_action(MENU_SOUND), MenuAction::SoundToggle);
     assert_eq!(menu_action(MENU_THEME_AUTO), MenuAction::ThemeSelect(Theme::Auto));
     assert_eq!(menu_action(MENU_THEME_LIGHT), MenuAction::ThemeSelect(Theme::Light));
     assert_eq!(menu_action(MENU_THEME_DARK), MenuAction::ThemeSelect(Theme::Dark));
@@ -1334,6 +1466,10 @@ mod tests {
     assert!(c.autostart_changed(true));
     assert!(!c.autostart_changed(true));
     assert!(c.autostart_changed(false));
+
+    assert!(c.sound_changed(true));
+    assert!(!c.sound_changed(true));
+    assert!(c.sound_changed(false));
 
     assert!(c.theme_changed("dark"));
     assert!(!c.theme_changed("dark"));

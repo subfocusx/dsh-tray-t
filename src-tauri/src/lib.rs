@@ -16,6 +16,7 @@ pub mod logging;
 pub mod notifications;
 pub mod process;
 pub mod settings;
+pub mod sound;
 pub mod status;
 pub mod theming;
 pub mod tray;
@@ -127,6 +128,7 @@ pub fn run() {
   // Seed the dashboard zoom from the persisted config: the tray "Zoom" actions
   // and the launcher both read the current factor through the shared state.
   state.settings.set_uizoom(cfg.uizoom);
+  state.settings.set_sound(cfg.soundonfinished);
 
   // Watchdog runs on its own thread, sharing the logger and publishing into
   // the status tracker (which the tray refresher-thread reads from).

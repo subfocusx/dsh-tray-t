@@ -49,6 +49,12 @@ pub struct Config {
   pub updatecheck: bool,
   pub updateintervalhours: u32,
   pub updateapply: bool,
+  /// Play the modern Windows notification sound when a DSH agent finishes its
+  /// final turn (fires on the agent `Finished` event).
+  pub soundonfinished: bool,
+  /// Optional custom `.wav` to play on agent completion instead of the system
+  /// sound; empty string selects the modern `SystemNotification` alias.
+  pub soundfile: String,
 }
 
 impl Default for Config {
@@ -87,6 +93,8 @@ impl Default for Config {
       updatecheck: true,
       updateintervalhours: 24,
       updateapply: true,
+      soundonfinished: true,
+      soundfile: String::new(),
     }
   }
 }
@@ -241,6 +249,10 @@ impl Config {
             num_u64(value, key, i64::from(self.updateintervalhours), 0, 8760, logger) as u32;
         }
         "updateapply" => self.updateapply = bool_value(value, key, self.updateapply, logger),
+        "soundonfinished" => {
+          self.soundonfinished = bool_value(value, key, self.soundonfinished, logger);
+        }
+        "soundfile" => self.soundfile = str_value(value, key, &self.soundfile, logger),
         _ => logger.warn(&format!("unknown config key: {}", key)),
       }
     }
@@ -371,6 +383,8 @@ mod tests {
     assert_eq!(c.startupgraceseconds, 120);
     assert_eq!(c.healthdebounceseconds, 20.0);
     assert_eq!(c.uizoom, 1.0);
+    assert!(c.soundonfinished);
+    assert_eq!(c.soundfile, "");
   }
 
   #[test]
@@ -468,7 +482,9 @@ mod tests {
         "uizoom": 1.5,
         "updatecheck": false,
         "updateintervalhours": 12,
-        "updateapply": false
+        "updateapply": false,
+        "soundonfinished": false,
+        "soundfile": "C:\\sounds\\done.wav"
       }"#,
     )
     .ok();
@@ -506,6 +522,8 @@ mod tests {
     assert!(!c.updatecheck);
     assert_eq!(c.updateintervalhours, 12);
     assert!(!c.updateapply);
+    assert!(!c.soundonfinished);
+    assert_eq!(c.soundfile, "C:\\sounds\\done.wav");
   }
 
   #[test]

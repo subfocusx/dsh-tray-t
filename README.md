@@ -14,6 +14,8 @@ Rust/Tauri 2 rewrite классического PowerShell-трея `dsh-tray.ps
 | Трей-иконка + меню (статус веб-сервера, агенты, dashboard, restart/stop, лог, выход) | ✅ |
 | Watchdog: TCP-проба здоровья, автоперезапуск `dsh web`, grace-период, backoff 5–30 с, кап рестартов | ✅ |
 | Монитор агентов через RPC API порта 3080 (`session.list` / `subagent.list`) | ✅ |
+| Звук при завершении работы агента (современный системный звук или свой WAV) | ✅ |
+| Чекбокс «Звук при завершении» в трей-меню (персист в `dsh-tray.json`) | ✅ |
 | Single-instance (второй запуск сам завершается) | ✅ |
 | Конфиг `dsh-tray.json` (порт, интервалы, баллуны, тема) | ✅ |
 | Автозапуск при входе в Windows (`.lnk` в папке Startup) | ✅ |
@@ -28,7 +30,7 @@ Rust/Tauri 2 rewrite классического PowerShell-трея `dsh-tray.ps
 
 ```powershell
 cd src-tauri
-cargo test        # 82 unit-теста, 0 warnings
+cargo test        # 168 unit-теста, 0 warnings
 cargo build       # dev-сборка
 cargo run         # запуск из консоли (лог в stdout + файл)
 ```
@@ -84,7 +86,9 @@ Start-Process .\src-tauri\target\debug\dsh-tray.exe
   "uizoom": 1.0,                       // масштаб панели (0.25–5.0); меняется подменю «Масштаб» и Ctrl+колесо
   "updatecheck": true,                 // проверять обновления при старте
   "updateintervalhours": 24,           // период проверки
-  "updateapply": true                  // показывать пункт «Update now»
+  "updateapply": true,                 // показывать пункт «Update now»
+  "soundonfinished": true,             // звук, когда агент закончил ход (Waiting) или завершён (Finished)
+  "soundfile": "",                     // свой .wav вместо системного; пусто = системный звук
 }
 ```
 

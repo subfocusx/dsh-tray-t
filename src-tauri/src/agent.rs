@@ -61,6 +61,10 @@ pub struct AgentTracker {
   snapshot: RwLock<AgentSnapshot>,
   events: Mutex<VecDeque<AgentEvent>>,
   prev: RwLock<Vec<AgentInfo>>,
+  /// Running ids of the MAIN session(s) (origin absent) from the last poll.
+  main_prev: RwLock<Vec<String>>,
+  /// Set once when the main model finished a turn (running → idle).
+  main_finished: Mutex<bool>,
 }
 
 impl AgentTracker {
@@ -69,6 +73,8 @@ impl AgentTracker {
       snapshot: RwLock::new(AgentSnapshot::initial()),
       events: Mutex::new(VecDeque::new()),
       prev: RwLock::new(Vec::new()),
+      main_prev: RwLock::new(Vec::new()),
+      main_finished: Mutex::new(false),
     }
   }
 
@@ -79,6 +85,35 @@ impl AgentTracker {
   pub fn drain_events(&self) -> Vec<AgentEvent> {
     let mut q = self.events.lock().unwrap_or_else(|e| e.into_inner());
     q.drain(..).collect()
+  }
+
+  /// Track the MAIN session(s) (the chat the user is working in). When the set
+  /// of running main sessions goes from non-empty to empty, the model just
+  /// finished a turn — flag that so the tray can play a completion cue.
+  pub fn apply_main(&self, running_ids: Vec<String>) {
+    let prev = self
+      .main_prev
+      .read()
+      .unwrap_or_else(|e| e.into_inner())
+      .clone();
+    *self
+      .main_prev
+      .write()
+      .unwrap_or_else(|e| e.into_inner()) = running_ids.clone();
+    if !prev.is_empty() && running_ids.is_empty() {
+      *self
+        .main_finished
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = true;
+    }
+  }
+
+  /// Consume the "main model finished a turn" flag (one-shot for the tray).
+  pub fn take_main_finished(&self) -> bool {
+    std::mem::replace(
+      &mut *self.main_finished.lock().unwrap_or_else(|e| e.into_inner()),
+      false,
+    )
   }
 
   /// Replace the current agent list; diffs against the previous list, emits
@@ -227,9 +262,51 @@ fn subagent_meta(item: &Value) -> (String, String) {
   (mode.to_string(), label.to_string())
 }
 
-/// One full poll: `session.list` -> subagent rows. Returns `None` when the
-/// server is unreachable or the reply is unusable.
-pub fn poll_once(port: u16, logger: &Logger) -> Option<Vec<AgentInfo>> {
+/// Collect the ids of running MAIN sessions (the chat the user is working in).
+///
+/// Per the API schema, only subagent sessions carry `origin: "subagent"`; the
+/// main session has NO `origin` at all. The subagent monitor (`parse_sessions`)
+/// deliberately drops it, so the model-completion cue must be tracked here.
+pub fn parse_main_running_ids(value: &Value) -> Vec<String> {
+  let items: &Vec<Value> = match value.get("items").and_then(|v| v.as_array()) {
+    Some(a) => a,
+    None => match value.as_array() {
+      Some(a) => a,
+      None => return Vec::new(),
+    },
+  };
+  let mut out = Vec::new();
+  for raw in items {
+    let is_subagent = raw.get("origin").and_then(|o| o.as_str()) == Some("subagent");
+    if is_subagent {
+      continue;
+    }
+    let running = raw.get("running").and_then(|r| r.as_bool()).unwrap_or(false);
+    if !running {
+      continue;
+    }
+    let Some(id) = raw
+      .get("id")
+      .or_else(|| raw.get("sessionId"))
+      .and_then(|i| i.as_str())
+    else {
+      continue;
+    };
+    out.push(id.to_string());
+  }
+  out
+}
+
+/// One full poll result: the subagent rows (for the tray Agents submenu) plus
+/// the running main-session ids (for the model-completion sound cue).
+pub struct AgentPoll {
+  pub agents: Vec<AgentInfo>,
+  pub main_running: Vec<String>,
+}
+
+/// One full poll: `session.list` -> subagent rows + main running ids. Returns
+/// `None` when the server is unreachable or the reply is unusable.
+pub fn poll_once(port: u16, logger: &Logger) -> Option<AgentPoll> {
   let payload = serde_json::json!({});
   let Some(resp) = crate::apiproxy::post_json(port, "session.list", &payload, logger) else {
     return None;
@@ -238,7 +315,10 @@ pub fn poll_once(port: u16, logger: &Logger) -> Option<Vec<AgentInfo>> {
     logger.warn("agent api: session.list reply not ok");
     return None;
   };
-  Some(parse_sessions(value))
+  Some(AgentPoll {
+    agents: parse_sessions(value),
+    main_running: parse_main_running_ids(value),
+  })
 }
 
 /// Forever loop for the monitor thread. Polls `session.list` every
@@ -256,10 +336,11 @@ pub fn agent_loop(
 
   loop {
     match poll_once(cfg.port, logger) {
-      Some(list) => {
+      Some(poll) => {
         // Remember the current revision so we only log on an actual change.
         let before = tracker.snapshot().revision;
-        tracker.apply(list);
+        tracker.apply(poll.agents);
+        tracker.apply_main(poll.main_running);
         let after = tracker.snapshot().revision;
         if after != before {
           let s = tracker.snapshot();
@@ -445,5 +526,53 @@ mod tests {
     t.apply(vec![info("a", "A", true)]);
     assert!(t.drain_events().is_empty());
     assert_eq!(t.snapshot().revision, 1);
+  }
+
+  #[test]
+  fn parse_main_running_ids_ignores_subagents_and_blank() {
+    // Main session (no origin) running; subagents and a blank main ignored.
+    let v = json!({
+      "items": [
+        { "sessionId": "main-1", "running": true },
+        { "sessionId": "main-blank", "running": false, "blank": true },
+        { "sessionId": "sub-1", "origin": "subagent", "running": true }
+      ]
+    });
+    let ids = parse_main_running_ids(&v);
+    assert_eq!(ids, vec!["main-1".to_string()]);
+  }
+
+  #[test]
+  fn parse_main_running_ids_accepts_bare_array_and_id_field() {
+    let v = json!([
+      { "id": "main-a", "running": true },
+      { "id": "sub-a", "origin": "subagent", "running": true }
+    ]);
+    assert_eq!(parse_main_running_ids(&v), vec!["main-a".to_string()]);
+    assert!(parse_main_running_ids(&json!({})).is_empty());
+  }
+
+  #[test]
+  fn main_tracker_fires_finished_on_running_to_idle() {
+    let t = AgentTracker::new();
+    assert!(!t.take_main_finished());
+    // Baseline: idle already — no event.
+    t.apply_main(vec![]);
+    assert!(!t.take_main_finished());
+    // Model starts running.
+    t.apply_main(vec!["main-1".to_string()]);
+    assert!(!t.take_main_finished());
+    // Model finishes its turn → flag fires (and is one-shot).
+    t.apply_main(vec![]);
+    assert!(t.take_main_finished());
+    assert!(!t.take_main_finished());
+  }
+
+  #[test]
+  fn main_tracker_no_event_when_still_running() {
+    let t = AgentTracker::new();
+    t.apply_main(vec!["main-1".to_string()]);
+    t.apply_main(vec!["main-2".to_string()]);
+    assert!(!t.take_main_finished());
   }
 }

@@ -51,6 +51,7 @@ pub struct SettingsState {
   theme: std::sync::RwLock<String>,
   autostart: std::sync::RwLock<bool>,
   zoom: std::sync::RwLock<f64>,
+  sound: std::sync::RwLock<bool>,
 }
 
 impl SettingsState {
@@ -59,6 +60,7 @@ impl SettingsState {
       theme: std::sync::RwLock::new(initial.to_string()),
       autostart: std::sync::RwLock::new(false),
       zoom: std::sync::RwLock::new(1.0),
+      sound: std::sync::RwLock::new(true),
     }
   }
 
@@ -85,6 +87,15 @@ impl SettingsState {
 
   pub fn set_uizoom(&self, factor: f64) {
     *self.zoom.write().unwrap_or_else(|e| e.into_inner()) = factor;
+  }
+
+  /// Whether the "sound on agent finish" cue is enabled.
+  pub fn sound(&self) -> bool {
+    *self.sound.read().unwrap_or_else(|e| e.into_inner())
+  }
+
+  pub fn set_sound(&self, enabled: bool) {
+    *self.sound.write().unwrap_or_else(|e| e.into_inner()) = enabled;
   }
 }
 
@@ -230,6 +241,11 @@ pub fn persist_uizoom(tray_root: &Path, factor: f64) -> std::io::Result<()> {
   persist_key(tray_root, "uizoom", serde_json::json!(factor))
 }
 
+/// Persist the "sound on agent finish" toggle into `dsh-tray.json`.
+pub fn persist_sound(tray_root: &Path, enabled: bool) -> std::io::Result<()> {
+  persist_key(tray_root, "soundonfinished", serde_json::json!(enabled))
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;
@@ -287,6 +303,16 @@ mod tests {
     assert_eq!(s.uizoom(), 1.0);
     s.set_uizoom(1.25);
     assert_eq!(s.uizoom(), 1.25);
+  }
+
+  #[test]
+  fn sound_state_defaults_on_and_toggles() {
+    let s = SettingsState::new("auto");
+    assert!(s.sound());
+    s.set_sound(false);
+    assert!(!s.sound());
+    s.set_sound(true);
+    assert!(s.sound());
   }
 
   #[test]
@@ -415,6 +441,23 @@ mod tests {
     let root = temp_root("persist_zoom_missing");
     let err = persist_uizoom(&root, 1.1).err().expect("must fail");
     assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+    let _ = std::fs::remove_dir_all(&root);
+  }
+
+  #[test]
+  fn persist_sound_updates_json_and_preserves_unknown_keys() {
+    let root = temp_root("persist_sound");
+    let path = root.join("dsh-tray.json");
+    std::fs::write(&path, r#"{"port":5000,"custom":"keep"}"#).unwrap();
+
+    persist_sound(&root, false).unwrap();
+
+    let v: serde_json::Value =
+      serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(v["soundonfinished"], false);
+    assert_eq!(v["port"], 5000);
+    assert_eq!(v["custom"], "keep");
+    assert_no_tmp_files(&root);
     let _ = std::fs::remove_dir_all(&root);
   }
 }
